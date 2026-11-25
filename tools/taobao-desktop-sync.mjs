@@ -21,8 +21,12 @@ const DEBUG_PORT = Number(process.env.TAOBAO_DEBUG_PORT || 9333);
 const TARGET_CONVERSATION = process.env.TAOBAO_TARGET_CONVERSATION || "捷豹國際集運站";
 const CHAT_URL = process.env.TAOBAO_CHAT_URL
   || "https://market.m.taobao.com/app/im/chat-core/index.html?spm=tbpcclient.personal_index.sidebar.message#/";
+const HOME_URL = process.env.TAOBAO_HOME_URL
+  || "https://pages-fast.m.taobao.com/wow/z/app/tbpc/tbhome-client/new-home?spm=tbpcclient.personal_index.sidebar.home&nativeVersion=classic";
 const ENSURE_TASK_NAME = process.env.TAOBAO_ENSURE_TASK || "OrderNumberEnsureTaobao";
 const RELAUNCH_COOLDOWN_MS = Number(process.env.TAOBAO_RELAUNCH_COOLDOWN_MS || 45 * 1000);
+/** Full home → messages recovery when no conversation is selected. */
+const CHAT_RECOVER_COOLDOWN_MS = Number(process.env.TAOBAO_CHAT_RECOVER_COOLDOWN_MS || 90 * 1000);
 /** After auto-login fails, stop clicking for a while so the user can finish QR / 快速进入 by hand. */
 const LOGIN_CLICK_COOLDOWN_MS = Number(process.env.TAOBAO_LOGIN_CLICK_COOLDOWN_MS || 10 * 60 * 1000);
 const POLL_MS = Number(process.env.TAOBAO_POLL_MS || 15000);
@@ -447,20 +451,90 @@ function cdpCall(wsUrl, method, params = {}, timeoutMs = 15000) {
   });
 }
 
+async function pickNavigablePage() {
+  const targets = await listDebugPages();
+  return targets.find((t) => t.type === "page" && t.url.includes("new-home"))
+    || targets.find((t) => t.type === "page" && /^https?:/i.test(t.url) && !t.url.includes("/app/im/"))
+    || targets.find((t) => t.type === "page" && t.url.includes("/app/im/"))
+    || targets.find((t) => t.type === "page" && t.url === "about:blank")
+    || targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl)
+    || null;
+}
+
+async function navigateAnyPage(url) {
+  const candidate = await pickNavigablePage();
+  if (!candidate?.webSocketDebuggerUrl) return false;
+  await cdpCall(candidate.webSocketDebuggerUrl, "Page.navigate", { url });
+  return true;
+}
+
 async function openChatPageViaNavigate() {
   // Prefer bringing up the sidebar chat URL; avoid leaving behind empty "please login" clones.
-  const targets = await listDebugPages();
-  const candidate = targets.find((t) => t.type === "page" && t.url.includes("new-home"))
-    || targets.find((t) => t.type === "page" && /^https?:/i.test(t.url) && !t.url.includes("/app/im/"))
-    || targets.find((t) => t.type === "page" && t.url === "about:blank");
-  if (!candidate?.webSocketDebuggerUrl) return false;
-  await cdpCall(candidate.webSocketDebuggerUrl, "Page.navigate", { url: CHAT_URL });
+  if (!(await navigateAnyPage(CHAT_URL))) return false;
   for (let i = 0; i < 25; i++) {
     await sleep(1000);
     const found = await findChatPage();
     if (found.page && found.info?.convCount > 0) return true;
   }
   return false;
+}
+
+let lastChatRecoverAt = 0;
+
+/**
+ * When no conversation is selected: home (check login) → messages → 捷豹.
+ * Heartbeat texts stay plain Chinese (no 「對話 無」).
+ */
+async function recoverChatViaHomeAndMessages(secret) {
+  const now = Date.now();
+  if (now - lastChatRecoverAt < CHAT_RECOVER_COOLDOWN_MS) {
+    return { ok: false, detail: "聊天室還沒選好" };
+  }
+  lastChatRecoverAt = now;
+  log("聊天室還沒選好，先回首頁檢查登入，再進消息…");
+  try {
+    await postHeartbeat(secret, { ok: false, detail: "正在重開聊天室" });
+  } catch {
+    // continue recovery even if heartbeat fails
+  }
+
+  await navigateAnyPage(HOME_URL);
+  await sleep(2500);
+  await dismissRewardLoginPops();
+
+  if (await homeLoginCardVisible()) {
+    log("首頁看起來未登入，嘗試自動登入…");
+    const gate = await clearLoginGates({ force: true });
+    if (!gate.cleared) return { ok: false, detail: "淘寶需手動登入" };
+    await sleep(2000);
+  } else {
+    await clearLoginGates();
+  }
+
+  if (!(await openChatPageViaNavigate())) {
+    return { ok: false, detail: "還沒打開消息頁" };
+  }
+
+  let found = await findChatPage();
+  if (!found.page) return { ok: false, detail: "還沒打開消息頁" };
+  found = await ensureTargetConversation(found);
+  await sleep(1000);
+  await scrollChatToLatest(found.page.webSocketDebuggerUrl);
+  let snapshot = JSON.parse(await evaluateInPage(found.page.webSocketDebuggerUrl, EXTRACT_EXPRESSION));
+  if (snapshot.active === TARGET_CONVERSATION) {
+    log("已重開並選回捷豹聊天室");
+    return { ok: true, found, snapshot };
+  }
+
+  await selectTargetConversation(found.page.webSocketDebuggerUrl);
+  await sleep(1200);
+  await scrollChatToLatest(found.page.webSocketDebuggerUrl);
+  snapshot = JSON.parse(await evaluateInPage(found.page.webSocketDebuggerUrl, EXTRACT_EXPRESSION));
+  if (snapshot.active === TARGET_CONVERSATION) {
+    log("已重開並選回捷豹聊天室");
+    return { ok: true, found, snapshot };
+  }
+  return { ok: false, detail: "聊天室還沒選好", found, snapshot };
 }
 
 async function selectTargetConversation(wsUrl) {
@@ -1301,10 +1375,10 @@ async function syncOnce() {
     log(`中國信託扣款未送出：${error.message}`);
   }
 
-  const found = await ensureChatReady();
+  let found = await ensureChatReady();
   if (found.error === "TAOBAO_NOT_RUNNING") {
     log("淘寶桌面版沒有以同步模式執行（找不到除錯埠）");
-    await postHeartbeat(secret, { ok: false, detail: "淘寶未開啟或不是同步模式" });
+    await postHeartbeat(secret, { ok: false, detail: "淘寶桌面沒開著" });
     return;
   }
   if (found.error === "NEED_MANUAL_LOGIN" || found.error === "NEED_UPDATE") {
@@ -1313,9 +1387,13 @@ async function syncOnce() {
     return;
   }
   if (found.error === "CHAT_NOT_OPEN" || !found.page) {
-    log("淘寶桌面版沒有開啟聊天頁（可能被登出，或還沒點開「消息」）");
-    await postHeartbeat(secret, { ok: false, detail: "聊天頁未開啟" });
-    return;
+    log("聊天頁未開啟，嘗試回首頁再進消息…");
+    const recovered = await recoverChatViaHomeAndMessages(secret);
+    if (!recovered.ok || !recovered.found?.page) {
+      await postHeartbeat(secret, { ok: false, detail: recovered.detail || "還沒打開消息頁" });
+      return;
+    }
+    found = recovered.found;
   }
 
   // Chat is usable; ignore leftover login tabs without a visible gate (those were causing false yellow).
@@ -1331,13 +1409,22 @@ async function syncOnce() {
   await scrollChatToLatest(found.page.webSocketDebuggerUrl);
   let snapshot = JSON.parse(await evaluateInPage(found.page.webSocketDebuggerUrl, EXTRACT_EXPRESSION));
   if (snapshot.active !== TARGET_CONVERSATION) {
-    log(`目前開的對話是「${snapshot.active || "無"}」，請切回「${TARGET_CONVERSATION}」`);
-    await postHeartbeat(secret, {
-      ok: false,
-      detail: `目前對話是「${snapshot.active || "無"}」`,
-      conversation: snapshot.active || ""
-    });
-    return;
+    const tip = snapshot.active
+      ? `開到別的聊天（${snapshot.active}），回首頁再進消息…`
+      : "聊天室還沒選好，回首頁再進消息…";
+    log(tip);
+    const recovered = await recoverChatViaHomeAndMessages(secret);
+    if (recovered.ok && recovered.snapshot) {
+      found = recovered.found;
+      snapshot = recovered.snapshot;
+    } else {
+      await postHeartbeat(secret, {
+        ok: false,
+        detail: recovered.detail || "聊天室還沒選好",
+        conversation: snapshot.active || ""
+      });
+      return;
+    }
   }
 
   // If still looking stale, re-select the conversation once to force the latest window.
