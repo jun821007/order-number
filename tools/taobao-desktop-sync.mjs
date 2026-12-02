@@ -176,11 +176,18 @@ async function inspectChatPage(page) {
       convCount: document.querySelectorAll(".conversation-item").length,
       names: [...document.querySelectorAll(".conversation-item .name")].map((n) => n.innerText.trim()).filter(Boolean),
       active: document.querySelector(".conversation-item.active .name")?.innerText?.trim() || null,
+      msgCount: document.querySelectorAll(".message-item").length,
+      newestTs: (() => {
+        const times = [...document.querySelectorAll(".message-item .time")]
+          .map((el) => (el.innerText || "").trim())
+          .filter(Boolean);
+        return times.length ? times[times.length - 1] : null;
+      })(),
       loggedOut: /您需要登录才能继续访问|請先登入|重新登[录錄]|扫码登|掃碼登|登录后继续|登入後繼續/.test(document.body?.innerText || "")
     })`);
     return JSON.parse(raw);
   } catch {
-    return { convCount: 0, names: [], active: null, loggedOut: true };
+    return { convCount: 0, names: [], active: null, msgCount: 0, newestTs: null, loggedOut: true };
   }
 }
 
@@ -366,30 +373,42 @@ async function findChatPage() {
   const candidates = targets.filter((t) => t.type === "page" && t.url.includes("/app/im/"));
   if (!candidates.length) return { error: "CHAT_NOT_OPEN" };
 
-  let best = null;
-  let bestScore = -1;
+  const inspected = [];
   for (const page of candidates) {
     const info = await inspectChatPage(page);
     // Prefer the real sidebar chat (has conversations) over the empty navigated clone.
-    let score = info.convCount;
+    // Critical: when two 捷豹 tabs exist, prefer the one whose newest message is later
+    // (stale mid-history clones used to eat heartbeats while today's 单号 sat in the other tab).
+    let score = info.convCount + (info.msgCount || 0);
     if (info.names.includes(TARGET_CONVERSATION)) score += 100;
     if (info.active === TARGET_CONVERSATION) score += 50;
     if (page.url.includes("spm=")) score += 5;
+    const newestMs = parseTaobaoLocalMs(info.newestTs);
+    if (Number.isFinite(newestMs)) score += Math.min(500, newestMs / 1e10);
     if (info.loggedOut || info.convCount === 0) score -= 1000;
-    if (score > bestScore) {
-      best = { page, info };
-      bestScore = score;
+    inspected.push({ page, info, score, newestMs: Number.isFinite(newestMs) ? newestMs : 0 });
+  }
+
+  inspected.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.newestMs - a.newestMs;
+  });
+  const best = inspected[0] || null;
+
+  // Close empty/logged-out/stale duplicate chat tabs so we don't keep picking the wrong one.
+  for (const item of inspected) {
+    if (item.page.id === best?.page?.id) continue;
+    if (item.info.loggedOut || item.info.convCount === 0 || item.info.msgCount === 0) {
+      await closeDebugPage(item.page);
+      continue;
+    }
+    if (best && item.newestMs && best.newestMs - item.newestMs > 6 * 60 * 60 * 1000) {
+      log(`關掉過期聊天分頁（最新 ${item.info.newestTs || "舊"}，保留 ${best.info.newestTs || "新"}）`);
+      await closeDebugPage(item.page);
     }
   }
 
-  // Close empty/logged-out duplicate chat tabs so we don't keep picking the wrong one.
-  for (const page of candidates) {
-    if (page.id === best?.page?.id) continue;
-    const info = await inspectChatPage(page);
-    if (info.loggedOut || info.convCount === 0) await closeDebugPage(page);
-  }
-
-  if (!best || bestScore < 0) return { error: "CHAT_NOT_OPEN" };
+  if (!best || best.score < 0) return { error: "CHAT_NOT_OPEN" };
   return { page: best.page, info: best.info };
 }
 
