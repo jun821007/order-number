@@ -384,12 +384,22 @@ async function findChatPage() {
     if (info.active === TARGET_CONVERSATION) score += 50;
     if (page.url.includes("spm=")) score += 5;
     const newestMs = parseTaobaoLocalMs(info.newestTs);
-    if (Number.isFinite(newestMs)) score += Math.min(500, newestMs / 1e10);
     if (info.loggedOut || info.convCount === 0) score -= 1000;
     inspected.push({ page, info, score, newestMs: Number.isFinite(newestMs) ? newestMs : 0 });
   }
 
+  const maxNewest = Math.max(0, ...inspected.map((item) => item.newestMs));
+  for (const item of inspected) {
+    if (maxNewest > 0 && item.newestMs === maxNewest) item.score += 400;
+  }
+
   inspected.sort((a, b) => {
+    if (b.newestMs !== a.newestMs && (a.info.active === TARGET_CONVERSATION || b.info.active === TARGET_CONVERSATION)) {
+      // Among usable 捷豹 tabs, newest message wins outright.
+      if (a.info.active === TARGET_CONVERSATION && b.info.active === TARGET_CONVERSATION) {
+        return b.newestMs - a.newestMs;
+      }
+    }
     if (b.score !== a.score) return b.score - a.score;
     return b.newestMs - a.newestMs;
   });
