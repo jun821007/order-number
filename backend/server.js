@@ -627,6 +627,8 @@ const INBOX_TOTAL_LINE = /^(?:合计|合計)\s*[:：]?\s*(\d+(?:\.\d+)?)/;
 const INBOX_PHONE = /09\d{8}/;
 const INBOX_TAIWAN_LINE = /^(?:台[湾灣])?(?:单号|單號)?\s*[:：]?\s*(\d{9,14})$/;
 const INBOX_TAIWAN_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+/** Inbound after a quote (e.g. 封條 later) can still join the open pending for the same owner. */
+const PENDING_ATTACH_WINDOW_MS = 2 * 24 * 60 * 60 * 1000;
 
 function requireInboxSecret(req, res, next) {
   if (!INBOX_SECRET) return res.status(503).json({ ok: false, error: "INBOX_SECRET_NOT_CONFIGURED" });
@@ -826,6 +828,64 @@ function applyInboundToData(data, items, nowIso) {
   });
 
   return { updated, missing, skipped };
+}
+
+function dedupePendingQuotes(inbox) {
+  const seenId = new Set();
+  const seenSig = new Set();
+  const next = [];
+  let removed = 0;
+  for (const pending of inbox.pending || []) {
+    const id = String(pending?.id || "");
+    const sig = `${pending?.message_ts || ""}|${(pending?.items || [])
+      .map((item) => String(item.tracking || "").trim().toLowerCase())
+      .filter(Boolean)
+      .sort()
+      .join(",")}`;
+    if ((id && seenId.has(id)) || seenSig.has(sig)) {
+      removed += 1;
+      continue;
+    }
+    if (id) seenId.add(id);
+    seenSig.add(sig);
+    next.push(pending);
+  }
+  inbox.pending = next;
+  return removed;
+}
+
+/** If a parcel arrives after the 拍 quote, fold it into the open pending for the same owner. */
+function attachArrivedToOpenPending(data, inbox, items, messageAt = Date.now()) {
+  if (!inbox.pending?.length || !items?.length) return [];
+  const index = buildServerTrackingIndex(data);
+  const added = [];
+  for (const pending of [...inbox.pending].reverse()) {
+    const pendingAt = parseTaobaoTime(pending.message_ts);
+    if (Number.isFinite(pendingAt) && messageAt - pendingAt > PENDING_ATTACH_WINDOW_MS) continue;
+    const pendingOwners = new Set();
+    for (const item of pending.items || []) {
+      for (const { friend } of index.get(String(item.tracking || "").toLowerCase()) || []) {
+        pendingOwners.add(friend.name);
+      }
+    }
+    if (!pendingOwners.size) continue;
+    if (!Array.isArray(pending.items)) pending.items = [];
+    for (const raw of items) {
+      const tracking = String(raw?.tracking || raw || "").trim();
+      if (!tracking) continue;
+      if (pending.items.some((item) => String(item.tracking || "").toLowerCase() === tracking.toLowerCase())) continue;
+      const entries = index.get(tracking.toLowerCase()) || [];
+      const hit = entries.find(({ friend, parcel }) =>
+        pendingOwners.has(friend.name) && parcel.status === "arrived_at_warehouse");
+      if (!hit) continue;
+      const weightRaw = Number(raw?.weight);
+      const weight = Number.isFinite(weightRaw) ? weightRaw : Number(hit.parcel.weight_kg) || 0;
+      pending.items.push({ tracking, weight });
+      added.push({ tracking, weight, pending_id: pending.id, owner: hit.friend.name || "" });
+    }
+    if (added.length) break;
+  }
+  return added;
 }
 
 function isUnassignedOwnerName(name) {
@@ -1081,13 +1141,17 @@ async function processInboxMessages(messages) {
         });
         if (result.updated.length || created.length) dataChanged = true;
         summary.inbound += result.updated.length + created.length;
-        if (result.updated.length || created.length || stillMissing.length) {
+        const attached = attachArrivedToOpenPending(data, inbox, parsed.items, messageAt);
+        if (result.updated.length || created.length || stillMissing.length || attached.length) {
           const parts = [];
           if (result.updated.length) {
             parts.push(`淘寶/自動入庫 ${result.updated.length} 筆：${result.updated.map((u) => `${u.weight.toFixed(1)} ${u.tracking} ${u.owner}`).join("、")}`);
           }
           if (created.length) {
             parts.push(`淘寶/件主未填入倉 ${created.length} 筆：${created.map((item) => `${Number(item.weight).toFixed(1)} ${item.tracking}`).join("、")}`);
+          }
+          if (attached.length) {
+            parts.push(`淘寶/補進待確認出貨 ${attached.length} 筆：${attached.map((u) => `${Number(u.weight).toFixed(1)} ${u.tracking} ${u.owner}`).join("、")}`);
           }
           if (stillMissing.length) parts.push(`淘寶/單號未key：${stillMissing.join("、")}`);
           inbox.log.push({ at: nowIso, message_ts: message.ts, type: "inbound", text: parts.join("；") });
@@ -1101,9 +1165,10 @@ async function processInboxMessages(messages) {
         const index = buildServerTrackingIndex(data);
         const shippable = parsed.items.filter((item) => (index.get(item.tracking.toLowerCase()) || [])
           .some(({ parcel }) => parcel.status !== "shipped_to_taiwan"));
-        if (shippable.length) {
+        const pendingId = `pend_${message.hash}`;
+        if (shippable.length && !inbox.pending.some((pending) => pending.id === pendingId)) {
           inbox.pending.push({
-            id: `pend_${message.hash}`,
+            id: pendingId,
             message_ts: message.ts,
             created_at: nowIso,
             items: parsed.items,
@@ -1357,6 +1422,48 @@ app.post("/api/inbox/pending/:id/resolve", requireAppAuth, async (req, res) => {
   } catch (error) {
     console.error(error);
     return res.status(500).json({ ok: false, error: "WRITE_FAILED" });
+  }
+});
+
+/** One-shot/ops: dedupe pending quotes and attach late inbound trackings (same owner) into the open 拍. */
+app.post("/api/inbox/pending/repair", requireInboxSecret, async (req, res) => {
+  const trackings = Array.isArray(req.body?.trackings) ? req.body.trackings : [];
+  const items = trackings
+    .map((item) => (typeof item === "string"
+      ? { tracking: item.trim() }
+      : { tracking: String(item?.tracking || "").trim(), weight: Number(item?.weight) }))
+    .filter((item) => item.tracking);
+  try {
+    const result = await withWriteLock(async () => {
+      const inbox = await readInbox();
+      const data = await readDataFile();
+      const removed = dedupePendingQuotes(inbox);
+      const attached = attachArrivedToOpenPending(data, inbox, items, Date.now());
+      if (removed || attached.length) {
+        inbox.log.push({
+          at: new Date().toISOString(),
+          message_ts: "",
+          type: "repair",
+          text: [
+            removed ? `合併重複待確認 ${removed} 筆` : "",
+            attached.length
+              ? `補進待確認 ${attached.map((row) => `${row.tracking}`).join("、")}`
+              : ""
+          ].filter(Boolean).join("；") || "待確認無需變更"
+        });
+      }
+      await writeInbox(inbox);
+      return {
+        removed,
+        attached,
+        pending_count: inbox.pending.length,
+        pending_items: (inbox.pending[inbox.pending.length - 1]?.items || []).map((item) => item.tracking)
+      };
+    });
+    return res.json({ ok: true, ...result });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ ok: false, error: "REPAIR_FAILED" });
   }
 });
 
