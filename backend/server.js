@@ -621,7 +621,8 @@ const INBOX_ADDRESS_WINDOW_MS = 60 * 60 * 1000;
 
 const UNASSIGNED_OWNER_NAME = "件主未填";
 const LEGACY_UNASSIGNED_OWNER_NAME = "未分件主";
-const INBOX_WEIGHT_LINE = /^(\d+(?:\.\d+)?)\s*(?:kg|公斤)?\s+([A-Za-z0-9]{6,})(?:\s+.*)?$/i;
+// Allow COD prefix used by 捷豹: "到付13 0.3 SF..." / "到付 13 0.3 SF..."
+const INBOX_WEIGHT_LINE = /^(?:到付\s*\d+(?:\.\d+)?\s+)?(\d+(?:\.\d+)?)\s*(?:kg|公斤)?\s+([A-Za-z0-9]{6,})(?:\s+.*)?$/i;
 const INBOX_PAY_LINE = /^拍\s*[:：]?\s*(\d+(?:\.\d+)?)/;
 const INBOX_TOTAL_LINE = /^(?:合计|合計)\s*[:：]?\s*(\d+(?:\.\d+)?)/;
 const INBOX_PHONE = /09\d{8}/;
