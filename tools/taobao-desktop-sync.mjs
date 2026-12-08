@@ -1376,7 +1376,12 @@ async function sync1688Orders() {
       await sleep(ORDER_DETAIL_DELAY_MS);
     }
 
-    const fresh = orders.filter((order) => order.status === "waitbuyerreceive" && !seenOrders.has(order.id));
+    // Include recent unseen "success" too: during a Session outage an order can leave
+    // waitbuyerreceive before we ever see it, and would otherwise be missed forever.
+    const fresh = orders.filter((order) => (
+      (order.status === "waitbuyerreceive" || order.status === "success")
+      && !seenOrders.has(order.id)
+    ));
     if (!fresh.length) {
       log("1688 訂單檢查完成｜沒有新發貨的訂單");
       last1688Error = "";
