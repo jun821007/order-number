@@ -36,7 +36,14 @@ const EXCLUDED_SELLERS = new Set((process.env.TAOBAO_EXCLUDED_SELLERS || "jiejie
 const ORDER_RETRY_MS = 5 * 60 * 1000;
 const CHROME_1688_PORT = Number(process.env.CHROME_1688_DEBUG_PORT || 9334);
 const ORDER_1688_LIST_URL = "https://air.1688.com/app/ctf-page/trade-order-list/buyer-order-list.html?page=1&pageSize=10";
+const ORDER_1688_LOGIN_URL = process.env.ORDER_1688_LOGIN_URL
+  || "https://login.taobao.com/member/login.jhtml?redirectURL=https%3A%2F%2Fwww.1688.com%2F";
 const ORDER_1688_MAX_PAGES = 3;
+/** Chat DOM can freeze on mid-history while the window looks blank; refresh sooner than a full day. */
+const CHAT_STALE_REFRESH_MS = Number(process.env.TAOBAO_CHAT_STALE_REFRESH_MS || 6 * 60 * 60 * 1000);
+const CHAT_STALE_REFRESH_COOLDOWN_MS = Number(process.env.TAOBAO_CHAT_STALE_REFRESH_COOLDOWN_MS || 30 * 60 * 1000);
+let last1688Error = "";
+let lastStaleRefreshAt = 0;
 const ORDER_MAX_PAGES = 5;
 const ORDER_DETAIL_DELAY_MS = 1500;
 const REMARK_MAX_CHARS = 20;
@@ -183,11 +190,12 @@ async function inspectChatPage(page) {
           .filter(Boolean);
         return times.length ? times[times.length - 1] : null;
       })(),
+      brokenUi: /安装完整版组件|安裝完整版元件|可使用查询聊天记录/.test(document.body?.innerText || ""),
       loggedOut: /您需要登录才能继续访问|請先登入|重新登[录錄]|扫码登|掃碼登|登录后继续|登入後繼續/.test(document.body?.innerText || "")
     })`);
     return JSON.parse(raw);
   } catch {
-    return { convCount: 0, names: [], active: null, msgCount: 0, newestTs: null, loggedOut: true };
+    return { convCount: 0, names: [], active: null, msgCount: 0, newestTs: null, brokenUi: false, loggedOut: true };
   }
 }
 
@@ -1294,6 +1302,25 @@ async function waitFor1688Page(session) {
   return "TIMEOUT";
 }
 
+async function open1688LoginInVisibleChrome() {
+  try {
+    const targets = await (await fetch(`http://127.0.0.1:${CHROME_1688_PORT}/json/list`, { signal: AbortSignal.timeout(5000) })).json();
+    const page = (targets || []).find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+    if (!page) return false;
+    await cdpCall(page.webSocketDebuggerUrl, "Page.navigate", { url: ORDER_1688_LOGIN_URL });
+    log("已打開 1688 登入／驗證頁，請在同步專用 Chrome 完成登入");
+    return true;
+  } catch (error) {
+    log(`無法打開 1688 登入頁：${error.message}`);
+    return false;
+  }
+}
+
+function mark1688SessionExpired(detail = "1688需重新登入") {
+  last1688Error = detail;
+  return open1688LoginInVisibleChrome();
+}
+
 async function sync1688Orders() {
   const secret = getSecret();
   if (!secret) return;
@@ -1303,6 +1330,7 @@ async function sync1688Orders() {
     session = await ChromeSession.open(ORDER_1688_LIST_URL);
   } catch {
     log("略過 1688：同步專用 Chrome 沒有開（點桌面「淘寶同步」捷徑或重新登入 Windows）");
+    last1688Error = "1688 Chrome沒開";
     return false;
   }
 
@@ -1310,19 +1338,31 @@ async function sync1688Orders() {
     const pageState = await waitFor1688Page(session);
     if (pageState === "LOGGED_OUT") {
       log("1688 已登出：請在同步專用 Chrome 重新登入 1688");
+      await mark1688SessionExpired("1688需重新登入");
       return false;
     }
     if (pageState !== "READY") {
       log("1688 訂單頁載入逾時");
+      last1688Error = "1688頁面逾時";
       return false;
     }
 
     const orders = [];
     for (let page = 1; page <= ORDER_1688_MAX_PAGES; page++) {
-      const res = await mtop1688(session, "mtop.1688.trading.dataline.service", {
-        serviceId: "OrderListDataLineService.buyerOrderList",
-        param: JSON.stringify({ page, pageSize: 20 })
-      });
+      let res;
+      try {
+        res = await mtop1688(session, "mtop.1688.trading.dataline.service", {
+          serviceId: "OrderListDataLineService.buyerOrderList",
+          param: JSON.stringify({ page, pageSize: 20 })
+        });
+      } catch (error) {
+        if (/SESSION_EXPIRED|Session过期|Session過期|FAIL_SYS_SESSION/i.test(error.message)) {
+          log("1688 Session 已過期：請在同步專用 Chrome 完成身份驗證／重新登入");
+          await mark1688SessionExpired("1688需重新登入");
+          return false;
+        }
+        throw error;
+      }
       const payload = res.data?.data?.result ?? res.data?.result;
       const list = typeof payload === "string" ? JSON.parse(payload) : payload;
       const rows = list?.data?.data || [];
@@ -1339,6 +1379,7 @@ async function sync1688Orders() {
     const fresh = orders.filter((order) => order.status === "waitbuyerreceive" && !seenOrders.has(order.id));
     if (!fresh.length) {
       log("1688 訂單檢查完成｜沒有新發貨的訂單");
+      last1688Error = "";
       return true;
     }
 
@@ -1354,7 +1395,9 @@ async function sync1688Orders() {
       numbers.forEach((tracking) => parcels.push({ tracking, remark: shortRemark(order.titles), order_id: order.orderId }));
       resolved.push(order.id);
     });
-    return submitParcels("1688 ", parcels, resolved, secret);
+    const submitted = await submitParcels("1688 ", parcels, resolved, secret);
+    last1688Error = "";
+    return submitted;
   } finally {
     await session.close();
   }
@@ -1369,6 +1412,9 @@ async function maybeSyncOrders() {
     } catch (error) {
       ok = false;
       log(`訂單檢查錯誤：${error.message}`);
+      if (/SESSION_EXPIRED|Session过期|Session過期|FAIL_SYS_SESSION/i.test(error.message)) {
+        await mark1688SessionExpired("1688需重新登入");
+      }
     }
   }
   lastOrderCheck = ok ? Date.now() : Date.now() - ORDER_POLL_MS + ORDER_RETRY_MS;
@@ -1456,10 +1502,23 @@ async function syncOnce() {
     }
   }
 
-  // If still looking stale, re-select the conversation once to force the latest window.
+  // Blank message pane (active chat but 0 bubbles) means the IM shell froze; rebuild via home→消息.
+  const pageInfo = await inspectChatPage(found.page);
+  if (pageInfo.active && pageInfo.msgCount === 0) {
+    log("聊天室已選但訊息區空白，回首頁再進消息拉最新…");
+    const recovered = await recoverChatViaHomeAndMessages(secret);
+    if (recovered.ok && recovered.snapshot) {
+      found = recovered.found;
+      snapshot = recovered.snapshot;
+    }
+  }
+
+  // Mid-history freeze: re-select sooner than a full day so same-day inbound is not missed.
   const newestTs = snapshot.messages?.[snapshot.messages.length - 1]?.ts || "";
   const newestAgeMs = newestTs ? Date.now() - parseTaobaoLocalMs(newestTs) : Number.POSITIVE_INFINITY;
-  if (Number.isFinite(newestAgeMs) && newestAgeMs > 36 * 60 * 60 * 1000) {
+  const staleDue = Number.isFinite(newestAgeMs) && newestAgeMs > CHAT_STALE_REFRESH_MS;
+  if (staleDue && Date.now() - lastStaleRefreshAt >= CHAT_STALE_REFRESH_COOLDOWN_MS) {
+    lastStaleRefreshAt = Date.now();
     log(`畫面訊息偏舊（最新 ${newestTs || "無"}），重新點對話拉最新…`);
     await selectTargetConversation(found.page.webSocketDebuggerUrl);
     await sleep(1200);
@@ -1471,7 +1530,11 @@ async function syncOnce() {
   const unsent = messages.filter((m) => !sentIds.has(m.id));
   if (!unsent.length) {
     log(`運作中｜畫面 ${messages.length} 則，沒有新訊息`);
-    await postHeartbeat(secret, { ok: true, detail: `畫面 ${messages.length} 則` });
+    if (last1688Error) {
+      await postHeartbeat(secret, { ok: false, detail: last1688Error });
+    } else {
+      await postHeartbeat(secret, { ok: true, detail: `畫面 ${messages.length} 則` });
+    }
     return;
   }
 
@@ -1479,7 +1542,11 @@ async function syncOnce() {
     const result = await postMessages(unsent, secret);
     rememberSent(unsent.map((m) => m.id));
     log(`送出 ${unsent.length} 則｜入庫 ${result.inbound || 0}、待出貨 ${result.quotes || 0}、台灣單號 ${result.taiwan || 0}`);
-    await postHeartbeat(secret, { ok: true, detail: `剛送出 ${unsent.length} 則` });
+    if (last1688Error) {
+      await postHeartbeat(secret, { ok: false, detail: last1688Error });
+    } else {
+      await postHeartbeat(secret, { ok: true, detail: `剛送出 ${unsent.length} 則` });
+    }
   } catch (error) {
     if (error.status === 401) log("密鑰錯誤：請執行 node taobao-desktop-sync.mjs --set-secret");
     else log(`送出失敗：${error.message}`);
