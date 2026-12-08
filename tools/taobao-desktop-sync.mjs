@@ -1393,10 +1393,13 @@ async function sync1688Orders() {
     const traceByOrder = new Map((traceResult || []).map((item) => [String(item.orderId), item.trace || []]));
     const parcels = [];
     const resolved = [];
-    // Unlike Taobao, 1688 has no virtual goods here: an order without a number is just not traced yet, so retry later.
+    // waitbuyerreceive without mailNo: retry later. success without mailNo: mark seen (no logistics / too old).
     fresh.forEach((order) => {
       const numbers = [...new Set((traceByOrder.get(order.orderId) || []).map((t) => t.mailNo).filter(Boolean))];
-      if (!numbers.length) return;
+      if (!numbers.length) {
+        if (order.status === "success") resolved.push(order.id);
+        return;
+      }
       numbers.forEach((tracking) => parcels.push({ tracking, remark: shortRemark(order.titles), order_id: order.orderId }));
       resolved.push(order.id);
     });
