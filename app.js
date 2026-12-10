@@ -1912,6 +1912,7 @@ function renderShippedSummary() {
   state.data.taiwan_parcel_groups.forEach((g) => {
     const rawTaiwanId = (g.tracking_id_taiwan || "").trim();
     groupMetaMap.set(rawTaiwanId, {
+      deliveredAt: g.delivered_at || "",
       settlementCny: Number.isFinite(Number(g.settlement_total_cny)) ? Number(g.settlement_total_cny) : null,
       settlementTwd: Number.isFinite(Number(g.settlement_total_twd)) ? Number(g.settlement_total_twd) : null,
       shippingMethod: (g.shipping_method || "").trim(),
@@ -1931,10 +1932,11 @@ function renderShippedSummary() {
     const ts = Number.isFinite(new Date(shippedAt).getTime()) ? new Date(shippedAt).getTime() : 0;
 
     if (!groupMap.has(rawTaiwanId)) {
-      const meta = groupMetaMap.get(rawTaiwanId) || { settlementCny: null, settlementTwd: null, shippingMethod: "", shippingAddress: "" };
+      const meta = groupMetaMap.get(rawTaiwanId) || { deliveredAt: "", settlementCny: null, settlementTwd: null, shippingMethod: "", shippingAddress: "" };
       groupMap.set(rawTaiwanId, {
         rawTaiwanId,
         displayTaiwanId,
+        deliveredAt: meta.deliveredAt,
         latestTs: ts,
         latestDate: formatDateOnly(shippedAt),
         settlementCny: meta.settlementCny,
@@ -1986,6 +1988,34 @@ function renderShippedSummary() {
   totalEl.className = "shipped-summary-total";
   totalEl.textContent = `合計重量: ${Number(totalWeight || 0).toFixed(1)}kg`;
   els.shippedSummaryList.appendChild(totalEl);
+
+  // Bulk catch-up: old groups whose carrier status is unknown/stuck are almost certainly delivered.
+  const STALE_DAYS = 7;
+  const staleCutoff = Date.now() - STALE_DAYS * 24 * 60 * 60 * 1000;
+  const staleGroups = groups.filter((group) => {
+    if (group.deliveredAt || isUnsetTaiwanTrackingId(group.rawTaiwanId)) return false;
+    if (!group.latestTs || group.latestTs > staleCutoff) return false;
+    const confirmed = parseTaiwanTrackingIds(group.rawTaiwanId)
+      .map((id) => state.trackingStatus.items[normalizeTrackingForStatus(id, group.shippingMethod)])
+      .filter(Boolean);
+    return !(confirmed.length && confirmed.every((row) => row.status === "已到貨"));
+  });
+  if (staleGroups.length) {
+    const bulkBtn = document.createElement("button");
+    bulkBtn.type = "button";
+    bulkBtn.className = "btn small";
+    bulkBtn.textContent = `把出貨超過 ${STALE_DAYS} 天的 ${staleGroups.length} 組標為已到貨`;
+    bulkBtn.addEventListener("click", () => {
+      if (!confirm(`確定把 ${staleGroups.length} 組（出貨超過 ${STALE_DAYS} 天、尚未標記到貨）標為已到貨？`)) return;
+      const stamp = nowIso();
+      staleGroups.forEach((group) => {
+        const target = state.data.taiwan_parcel_groups.find((g) => (g.tracking_id_taiwan || "").trim() === group.rawTaiwanId);
+        if (target) target.delivered_at = stamp;
+      });
+      persistAndRender(`已標記 ${staleGroups.length} 組為已到貨`);
+    });
+    els.shippedSummaryList.appendChild(bulkBtn);
+  }
 
   groups.forEach((group) => {
     const detail = document.createElement("details");
@@ -2180,8 +2210,19 @@ function renderShippedSummary() {
     footer.className = "shipped-group-footer";
     footer.innerHTML = `此單號合計重量: ${Number(groupWeight || 0).toFixed(1)}kg<br>出貨時間: ${group.latestDate}`;
 
+    const deliveredBtn = document.createElement("button");
+    deliveredBtn.type = "button";
+    deliveredBtn.className = "btn small shipped-copy-btn";
+    deliveredBtn.textContent = group.deliveredAt ? "取消已到貨" : "標記已到貨";
+    deliveredBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setTaiwanGroupDelivered(group.rawTaiwanId, !group.deliveredAt);
+    });
+
     detail.appendChild(copyBtn);
     detail.appendChild(editBtn);
+    detail.appendChild(deliveredBtn);
     detail.appendChild(amountInfo);
     detail.appendChild(tools);
     detail.appendChild(ul);
@@ -2421,8 +2462,21 @@ function formatStatusAge(iso) {
 }
 
 /** Returns a badge element for a shipped group, or null when 主控台 has no record (e.g. older than 7 days). */
+const TRACKING_FAILURE_TEXT = /failed|HTTP|fetch|timeout|逾時|查詢失敗|驗證碼|OCR|已停用|尚未支援|未回結果|異常|錯誤/i;
+
 function buildTrackingBadge(group) {
-  if (!group || isUnsetTaiwanTrackingId(group.rawTaiwanId)) return null;
+  if (!group) return null;
+
+  // Manual mark wins: the carrier lookup can fail (e.g. HCT blocks the server IP) while the parcel already arrived.
+  if (group.deliveredAt) {
+    const manual = document.createElement("span");
+    manual.className = "tracking-badge tracking-arrived";
+    manual.textContent = "已到貨";
+    manual.title = `手動標記 ${formatStatusAge(group.deliveredAt)}`;
+    return manual;
+  }
+  if (isUnsetTaiwanTrackingId(group.rawTaiwanId)) return null;
+
   const rows = parseTaiwanTrackingIds(group.rawTaiwanId)
     .map((id) => state.trackingStatus.items[normalizeTrackingForStatus(id, group.shippingMethod)])
     .filter(Boolean);
@@ -2431,16 +2485,31 @@ function buildTrackingBadge(group) {
   const pendingRows = rows.filter((row) => row.status !== "已到貨");
   const arrivedAll = pendingRows.length === 0;
   const pick = arrivedAll ? rows[0] : pendingRows[0];
-  const isFailureText = /查詢失敗|驗證碼|OCR|已停用|尚未支援|未回結果/.test(pick.status_text || "");
+  const isFailureText = !arrivedAll && TRACKING_FAILURE_TEXT.test(pick.status_text || "");
+  const checked = formatStatusAge(pick.last_check_date);
 
   const badge = document.createElement("span");
+  if (isFailureText) {
+    // Do not claim "運輸中" when the lookup itself is broken; the real state is unknown.
+    badge.className = "tracking-badge tracking-unknown";
+    badge.textContent = "貨態查不到";
+    badge.title = [pick.carrier, checked ? `最後查詢 ${checked}` : "", "物流網站暫時查不到，可手動標記已到貨"].filter(Boolean).join("｜");
+    return badge;
+  }
   badge.className = `tracking-badge ${arrivedAll ? "tracking-arrived" : "tracking-transit"}`;
   const label = arrivedAll ? "已到貨" : "運輸中";
-  const text = isFailureText ? "貨態待更新" : (pick.status_text || "");
+  const text = pick.status_text || "";
   badge.textContent = text ? `${label}・${text}` : label;
-  const checked = formatStatusAge(pick.last_check_date);
   badge.title = [pick.carrier, checked ? `最後查詢 ${checked}` : "", pick.status_text].filter(Boolean).join("｜");
   return badge;
+}
+
+function setTaiwanGroupDelivered(rawTaiwanId, delivered) {
+  const target = state.data.taiwan_parcel_groups.find((g) => (g.tracking_id_taiwan || "").trim() === rawTaiwanId);
+  if (!target) return toast("找不到這組台灣單號");
+  if (delivered) target.delivered_at = nowIso();
+  else delete target.delivered_at;
+  persistAndRender(delivered ? "已標記為已到貨" : "已取消已到貨");
 }
 
 function formatInboxLogText(entry) {
