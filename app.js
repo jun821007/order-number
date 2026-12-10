@@ -101,6 +101,7 @@ const state = {
   inbox: { pending: [], log: [], sync: null, syncLine: null },
   trackingStatus: { items: {}, fetchedAt: 0 },
   shippedCollapsed: true,
+  openShippedMonths: new Set(),
   friendListCollapsed: true,
   manualToolsCollapsed: true,
   shipCollapsed: true,
@@ -2021,6 +2022,40 @@ function renderShippedSummary() {
     els.shippedSummaryList.appendChild(bulkBtn);
   }
 
+  // Group by shipped month: current month stays flat, older months are folded away.
+  const monthKeyOf = (ts) => {
+    if (!ts) return "unknown";
+    const d = new Date(ts);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  };
+  const nowDate = new Date();
+  const currentMonthKey = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, "0")}`;
+  const monthBuckets = new Map();
+  const getGroupContainer = (group) => {
+    const key = monthKeyOf(group.latestTs);
+    if (key === currentMonthKey) return els.shippedSummaryList;
+    if (!monthBuckets.has(key)) {
+      const wrap = document.createElement("details");
+      wrap.className = "shipped-month";
+      wrap.open = !!keyword || state.openShippedMonths.has(key);
+      wrap.addEventListener("toggle", () => {
+        if (keyword) return;
+        if (wrap.open) state.openShippedMonths.add(key);
+        else state.openShippedMonths.delete(key);
+      });
+      const head = document.createElement("summary");
+      const body = document.createElement("div");
+      body.className = "shipped-month-body";
+      wrap.append(head, body);
+      els.shippedSummaryList.appendChild(wrap);
+      monthBuckets.set(key, { key, head, body, count: 0, weight: 0 });
+    }
+    const bucket = monthBuckets.get(key);
+    bucket.count += 1;
+    bucket.weight += group.items.reduce((sum, item) => sum + item.weight, 0);
+    return bucket.body;
+  };
+
   groups.forEach((group) => {
     const detail = document.createElement("details");
     detail.className = "shipped-group";
@@ -2231,7 +2266,14 @@ function renderShippedSummary() {
     detail.appendChild(tools);
     detail.appendChild(ul);
     detail.appendChild(footer);
-    els.shippedSummaryList.appendChild(detail);
+    getGroupContainer(group).appendChild(detail);
+  });
+
+  monthBuckets.forEach((bucket) => {
+    const label = bucket.key === "unknown"
+      ? "日期不明"
+      : `${bucket.key.slice(0, 4)} 年 ${Number(bucket.key.slice(5))} 月`;
+    bucket.head.textContent = `${label}｜${bucket.count} 組｜${bucket.weight.toFixed(1)}kg（點開查看）`;
   });
 }
 

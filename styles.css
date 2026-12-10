@@ -797,6 +797,25 @@ th, td {
   font-weight: 600;
 }
 
+.shipped-month {
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #eef2f7;
+  padding: 8px 10px;
+}
+
+.shipped-month > summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: #111827;
+}
+
+.shipped-month-body {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
 .shipped-group {
   border: 1px solid var(--line);
   border-radius: 10px;
