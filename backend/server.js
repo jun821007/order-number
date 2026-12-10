@@ -1467,6 +1467,43 @@ async function loadHorusTrackingStatus() {
   }
 }
 
+// Relay for the home Windows worker: it only holds INBOX_SECRET, we hold the shared secret for 主控台.
+async function relayToHorus(method, pathWithQuery, body) {
+  if (!HORUS_READ_SECRET) return { status: 503, json: { ok: false, error: "HORUS_READ_SECRET not configured" } };
+  try {
+    const response = await fetch(`${HORUS_API_BASE_URL}${pathWithQuery}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${HORUS_READ_SECRET}`,
+        Accept: "application/json",
+        ...(body ? { "Content-Type": "application/json" } : {})
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(20000)
+    });
+    const json = await response.json().catch(() => ({ ok: false, error: "BAD_UPSTREAM_JSON" }));
+    return { status: response.status, json };
+  } catch (error) {
+    console.error("horus relay failed:", error.message);
+    return { status: 502, json: { ok: false, error: "HORUS_UNREACHABLE" } };
+  }
+}
+
+app.get("/api/inbox/tracking-queue", requireInboxSecret, async (req, res) => {
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+  const result = await relayToHorus("GET", `/api/integration/tracking-queue?limit=${limit}`);
+  return res.status(result.status).json(result.json);
+});
+
+app.post("/api/inbox/tracking-report", requireInboxSecret, async (req, res) => {
+  const results = Array.isArray(req.body?.results) ? req.body.results.slice(0, 200) : null;
+  if (!results) return res.status(400).json({ ok: false, error: "INVALID_PAYLOAD" });
+  const result = await relayToHorus("POST", "/api/integration/tracking-report", { results });
+  // New carrier results should show on the badges right away.
+  if (result.status === 200) trackingStatusCache = { at: 0, items: trackingStatusCache.items };
+  return res.status(result.status).json(result.json);
+});
+
 app.get("/api/order-tool/tracking-status", requireAppAuth, async (_req, res) => {
   const result = await loadHorusTrackingStatus();
   return res.json({ ok: true, items: result.items, stale: result.stale, fetched_at: result.fetchedAt || null });
