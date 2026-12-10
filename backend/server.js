@@ -1429,6 +1429,49 @@ app.post("/api/inbox/orders", requireInboxSecret, async (req, res) => {
   }
 });
 
+// Carrier status is queried and stored by 主控台 (Horus); we only read it. Same shared secret as /api/horus/*.
+const HORUS_API_BASE_URL = (process.env.HORUS_API_BASE_URL || "https://horus-production-0277.up.railway.app").trim().replace(/\/+$/, "");
+const TRACKING_STATUS_TTL_MS = 60 * 1000;
+let trackingStatusCache = { at: 0, items: {} };
+
+async function loadHorusTrackingStatus() {
+  if (Date.now() - trackingStatusCache.at < TRACKING_STATUS_TTL_MS) {
+    return { items: trackingStatusCache.items, stale: false, fetchedAt: trackingStatusCache.at };
+  }
+  if (!HORUS_READ_SECRET) return { items: trackingStatusCache.items, stale: true, fetchedAt: trackingStatusCache.at };
+  try {
+    const response = await fetch(`${HORUS_API_BASE_URL}/api/integration/tracking-status`, {
+      headers: { Authorization: `Bearer ${HORUS_READ_SECRET}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const json = await response.json();
+    const items = {};
+    for (const row of Array.isArray(json?.items) ? json.items : []) {
+      const key = normalizeTrackingForHorus(row?.tracking_number, row?.carrier === "超商" ? "超商" : "");
+      if (!key) continue;
+      items[key] = {
+        carrier: String(row.carrier || ""),
+        status: String(row.status || ""),
+        status_text: String(row.status_text || ""),
+        last_check_date: row.last_check_date || null,
+        arrived_at: row.arrived_at || null
+      };
+    }
+    trackingStatusCache = { at: Date.now(), items };
+    return { items, stale: false, fetchedAt: trackingStatusCache.at };
+  } catch (error) {
+    console.error("horus tracking-status failed:", error.message);
+    // Keep serving the last good snapshot instead of breaking the shipped list.
+    return { items: trackingStatusCache.items, stale: true, fetchedAt: trackingStatusCache.at };
+  }
+}
+
+app.get("/api/order-tool/tracking-status", requireAppAuth, async (_req, res) => {
+  const result = await loadHorusTrackingStatus();
+  return res.json({ ok: true, items: result.items, stale: result.stale, fetched_at: result.fetchedAt || null });
+});
+
 app.get("/api/inbox/state", requireAppAuth, async (_req, res) => {
   try {
     const inbox = await readInbox();

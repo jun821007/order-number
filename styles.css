@@ -811,6 +811,30 @@ th, td {
   white-space: pre-line;
 }
 
+.tracking-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.6;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.tracking-badge.tracking-transit {
+  background: #fff4e0;
+  color: #9a5a00;
+  border: 1px solid #f1c27a;
+}
+
+.tracking-badge.tracking-arrived {
+  background: #e6f7ef;
+  color: #0b6b44;
+  border: 1px solid #8fd5b3;
+}
+
 .shipped-group-items {
   margin: 8px 0 0;
   padding-left: 18px;

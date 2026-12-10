@@ -99,6 +99,7 @@ const state = {
   syncing: false,
   pendingSyncRender: false,
   inbox: { pending: [], log: [], sync: null, syncLine: null },
+  trackingStatus: { items: {}, fetchedAt: 0 },
   shippedCollapsed: true,
   friendListCollapsed: true,
   manualToolsCollapsed: true,
@@ -2001,6 +2002,8 @@ function renderShippedSummary() {
       copyText(formatTaiwanTrackingDisplay(group.rawTaiwanId));
     });
     summary.append(summaryTaiwan, document.createTextNode(` | 日期 ${group.latestDate}`));
+    const trackingBadge = buildTrackingBadge(group);
+    if (trackingBadge) summary.append(document.createTextNode(" "), trackingBadge);
     detail.appendChild(summary);
 
     const groupWeight = group.items.reduce((sum, item) => sum + item.weight, 0);
@@ -2379,6 +2382,67 @@ async function fetchInboxState() {
   }
 }
 
+// Carrier status comes from 主控台 via our backend. Failure just hides the badges.
+const TRACKING_STATUS_REFRESH_MS = 60 * 1000;
+let trackingStatusLoading = false;
+
+async function fetchTrackingStatus(force = false) {
+  if (!state.authReady || trackingStatusLoading) return;
+  if (!force && Date.now() - state.trackingStatus.fetchedAt < TRACKING_STATUS_REFRESH_MS) return;
+  trackingStatusLoading = true;
+  try {
+    const response = await authRequest("/api/order-tool/tracking-status", { method: "GET" });
+    if (!response.ok) return;
+    const json = await response.json();
+    state.trackingStatus = { items: json.items || {}, fetchedAt: Date.now() };
+    renderShippedSummary();
+  } catch (error) {
+    console.error(error);
+  } finally {
+    trackingStatusLoading = false;
+  }
+}
+
+/** Same key rules as the backend/主控台: letters (超商) keep alnum uppercase, otherwise digits only. */
+function normalizeTrackingForStatus(rawId, shippingMethod) {
+  const compact = String(rawId || "").trim().replace(/\s+/g, "");
+  if ((shippingMethod || "").trim() === "超商" || /[a-zA-Z]/.test(compact)) {
+    return compact.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  }
+  return compact.replace(/\D/g, "");
+}
+
+function formatStatusAge(iso) {
+  const ts = Date.parse(iso || "");
+  if (!Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Returns a badge element for a shipped group, or null when 主控台 has no record (e.g. older than 7 days). */
+function buildTrackingBadge(group) {
+  if (!group || isUnsetTaiwanTrackingId(group.rawTaiwanId)) return null;
+  const rows = parseTaiwanTrackingIds(group.rawTaiwanId)
+    .map((id) => state.trackingStatus.items[normalizeTrackingForStatus(id, group.shippingMethod)])
+    .filter(Boolean);
+  if (!rows.length) return null;
+
+  const pendingRows = rows.filter((row) => row.status !== "已到貨");
+  const arrivedAll = pendingRows.length === 0;
+  const pick = arrivedAll ? rows[0] : pendingRows[0];
+  const isFailureText = /查詢失敗|驗證碼|OCR|已停用|尚未支援|未回結果/.test(pick.status_text || "");
+
+  const badge = document.createElement("span");
+  badge.className = `tracking-badge ${arrivedAll ? "tracking-arrived" : "tracking-transit"}`;
+  const label = arrivedAll ? "已到貨" : "運輸中";
+  const text = isFailureText ? "貨態待更新" : (pick.status_text || "");
+  badge.textContent = text ? `${label}・${text}` : label;
+  const checked = formatStatusAge(pick.last_check_date);
+  badge.title = [pick.carrier, checked ? `最後查詢 ${checked}` : "", pick.status_text].filter(Boolean).join("｜");
+  return badge;
+}
+
 function formatInboxLogText(entry) {
   const text = String(entry?.text || "");
   if (/^(淘寶|LINE)\//.test(text)) return text;
@@ -2642,6 +2706,7 @@ async function loadDataAndRender() {
   state.selectedFriendId = state.data.friends[0]?.id || null;
   render();
   fetchInboxState();
+  fetchTrackingStatus(true);
   return true;
 }
 
@@ -2781,6 +2846,7 @@ async function init() {
   const syncNow = () => {
     refreshFromServer();
     fetchInboxState();
+    fetchTrackingStatus();
   };
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) syncNow();
