@@ -1326,10 +1326,22 @@ async function addTaobaoOrders(ownerName, orders, source = "taobao") {
     const added = [];
     const existing = [];
     const claimed = [];
+    const remarkFixed = [];
 
     orders.forEach(({ tracking, remark }) => {
       const key = tracking.toLowerCase();
       if (index.has(key)) {
+        // The LINE notebook is the source of truth for its own remarks: if the note was edited
+        // after the first sync, follow it (never for shipped parcels, never from Taobao/1688 titles).
+        if (source === "line-notebook" && remark) {
+          (index.get(key) || []).forEach(({ friend, parcel }) => {
+            if (friend !== owner) return;
+            if (parcel.status === "shipped_to_taiwan") return;
+            if ((parcel.remark || "").trim() === remark) return;
+            remarkFixed.push({ tracking, from: parcel.remark || "", to: remark });
+            parcel.remark = remark;
+          });
+        }
         // Warehouse notice can arrive before the LINE notebook entry, leaving the parcel under 件主未填.
         // When the notebook later names the owner, move it over instead of ignoring it.
         const entries = index.get(key) || [];
@@ -1364,10 +1376,18 @@ async function addTaobaoOrders(ownerName, orders, source = "taobao") {
       added.push({ tracking, remark });
     });
 
-    if (added.length || claimed.length) {
+    if (added.length || claimed.length || remarkFixed.length) {
       await backupCurrentDataFile();
       await writeDataFile({ ...data, version: data.version + 1 });
       const inbox = await readInbox();
+      if (remarkFixed.length) {
+        inbox.log.push({
+          at: nowIso,
+          message_ts: "",
+          type: "orders",
+          text: `${orderSourceLogPrefix(source)} 依記事本更新備註 ${remarkFixed.length} 筆（${ownerName}）：${remarkFixed.map((r) => `${r.tracking} 「${r.from || "空"}」→「${r.to}」`).join("、")}`
+        });
+      }
       if (added.length) {
         inbox.log.push({
           at: nowIso,
@@ -1386,7 +1406,7 @@ async function addTaobaoOrders(ownerName, orders, source = "taobao") {
       }
       await writeInbox(inbox);
     }
-    return { added: added.length, existing: existing.length, claimed: claimed.length };
+    return { added: added.length, existing: existing.length, claimed: claimed.length, remarkUpdated: remarkFixed.length };
   });
 }
 
