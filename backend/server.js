@@ -1325,10 +1325,25 @@ async function addTaobaoOrders(ownerName, orders, source = "taobao") {
     const nowIso = new Date().toISOString();
     const added = [];
     const existing = [];
+    const claimed = [];
 
     orders.forEach(({ tracking, remark }) => {
       const key = tracking.toLowerCase();
       if (index.has(key)) {
+        // Warehouse notice can arrive before the LINE notebook entry, leaving the parcel under 件主未填.
+        // When the notebook later names the owner, move it over instead of ignoring it.
+        const entries = index.get(key) || [];
+        const sitsInUnassigned = entries.length > 0 && entries.every(({ friend }) => isUnassignedOwnerName(friend.name));
+        if (sitsInUnassigned && !isUnassignedOwnerName(owner.name)) {
+          entries.forEach(({ friend, parcel }) => {
+            friend.parcels = (friend.parcels || []).filter((item) => item !== parcel);
+            if (!parcel.remark && remark) parcel.remark = remark;
+            owner.parcels.push(parcel);
+          });
+          index.set(key, entries.map(({ parcel }) => ({ friend: owner, parcel })));
+          claimed.push({ tracking, remark });
+          return;
+        }
         existing.push(tracking);
         return;
       }
@@ -1349,19 +1364,29 @@ async function addTaobaoOrders(ownerName, orders, source = "taobao") {
       added.push({ tracking, remark });
     });
 
-    if (added.length) {
+    if (added.length || claimed.length) {
       await backupCurrentDataFile();
       await writeDataFile({ ...data, version: data.version + 1 });
       const inbox = await readInbox();
-      inbox.log.push({
-        at: nowIso,
-        message_ts: "",
-        type: "orders",
-        text: `${orderSourceLogPrefix(source)} ${added.length} 筆（${ownerName}）：${added.map((a) => `${a.tracking} ${a.remark}`.trim()).join("、")}`
-      });
+      if (added.length) {
+        inbox.log.push({
+          at: nowIso,
+          message_ts: "",
+          type: "orders",
+          text: `${orderSourceLogPrefix(source)} ${added.length} 筆（${ownerName}）：${added.map((a) => `${a.tracking} ${a.remark}`.trim()).join("、")}`
+        });
+      }
+      if (claimed.length) {
+        inbox.log.push({
+          at: nowIso,
+          message_ts: "",
+          type: "orders",
+          text: `${orderSourceLogPrefix(source)} 認領件主未填 ${claimed.length} 筆 → ${ownerName}：${claimed.map((a) => `${a.tracking} ${a.remark}`.trim()).join("、")}`
+        });
+      }
       await writeInbox(inbox);
     }
-    return { added: added.length, existing: existing.length };
+    return { added: added.length, existing: existing.length, claimed: claimed.length };
   });
 }
 
