@@ -1653,21 +1653,25 @@ function buildParcelCard(parcel, ownerName, className) {
   div.innerHTML = `
     <label class="parcel-card-check"><input type="checkbox" data-parcel-id="${parcel.id}" ${state.selectedParcelIds.has(parcel.id) ? "checked" : ""}></label>
     <div class="parcel-card-body">
-      <div class="parcel-card-tracking"><button class="link-btn" data-edit-id="${parcel.id}">${parcel.tracking_id_china}</button></div>
-      <div class="parcel-card-meta">
-        <span>${ownerCellHtml(parcel, ownerName)}</span>
+      <div class="parcel-card-top">
+        <div class="parcel-card-tracking"><button class="link-btn" data-edit-id="${parcel.id}">${parcel.tracking_id_china}</button></div>
+        <div class="parcel-card-owner">${ownerCellHtml(parcel, ownerName)}</div>
+      </div>
+      <div class="parcel-card-line">
+        <div class="parcel-card-remark"><button type="button" class="remark-btn" data-remark-id="${parcel.id}" title="點一下改備註">${escapeHtml(parcel.remark) || "＋備註"}</button></div>
+        <div class="parcel-card-date">${formatDateOnly(parcel.shipped_to_taiwan_time || parcel.arrived_at_warehouse_time || parcel.created_at)}</div>
+      </div>
+      ${tw ? '<div class="parcel-card-tw tw-display">台灣: ' + tw + "</div>" : ""}
+      <div class="parcel-card-actions">
         <select class="${getStatusSelectClass(parcel.status)}" data-status-id="${parcel.id}">${buildStatusOptions(parcel.status)}</select>
-      </div>
-      <div class="mobile-weight-editor">
-        <label>重量(kg)</label>
-        <input class="weight-input" type="number" min="0" step="0.1" value="${Number(parcel.weight_kg || 0).toFixed(1)}" data-weight-id="${parcel.id}">
-      </div>
-      <div class="parcel-card-remark"><button type="button" class="remark-btn" data-remark-id="${parcel.id}" title="點一下改備註">${escapeHtml(parcel.remark) || "點一下填備註"}</button></div>
-      ${tw ? '<div class="parcel-card-tw tw-display">台灣:\n' + tw + "</div>" : ""}
-      <div class="parcel-card-date">${formatDateOnly(parcel.shipped_to_taiwan_time || parcel.arrived_at_warehouse_time || parcel.created_at)}</div>
-      <div class="button-row tight">
-        <button class="btn small" data-copy-one="${parcel.id}">複製</button>
-        <button class="btn danger small" data-delete-parcel="${parcel.id}">刪除</button>
+        <span class="mobile-weight-editor">
+          <input class="weight-input" type="number" min="0" step="0.1" value="${Number(parcel.weight_kg || 0).toFixed(1)}" data-weight-id="${parcel.id}" aria-label="重量(kg)">
+          <label>kg</label>
+        </span>
+        <span class="parcel-card-btns">
+          <button class="btn small" data-copy-one="${parcel.id}">複製</button>
+          <button class="btn danger small" data-delete-parcel="${parcel.id}">刪除</button>
+        </span>
       </div>
     </div>
   `;
