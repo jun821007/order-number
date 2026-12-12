@@ -1689,7 +1689,8 @@ function renderParcelRows() {
   const shippedRows = scopedRows
     .filter((row) => row.parcel.status === "shipped_to_taiwan")
     .sort((a, b) => compareByNewestShipped(a.parcel, b.parcel));
-  const forceExpandShipped = els.statusFilter.value === "shipped_to_taiwan";
+  const keywordActive = Boolean((els.searchInput?.value || "").trim());
+  const forceExpandShipped = els.statusFilter.value === "shipped_to_taiwan" || (keywordActive && shippedRows.length > 0);
   const hideShipped = !forceExpandShipped && state.shippedCollapsed;
 
   els.parcelTbody.innerHTML = "";

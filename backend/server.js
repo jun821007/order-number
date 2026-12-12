@@ -863,6 +863,12 @@ function attachArrivedToOpenPending(data, inbox, items, messageAt = Date.now()) 
   for (const pending of [...inbox.pending].reverse()) {
     const pendingAt = parseTaobaoTime(pending.message_ts);
     if (Number.isFinite(pendingAt) && messageAt - pendingAt > PENDING_ATTACH_WINDOW_MS) continue;
+    // After 付了 / 已掛台幣，這筆出貨視為已結，後面新到倉的不要再塞進同一筆待確認。
+    const hasPaidSignal = Number.isFinite(Number(pending.paid_twd))
+      || (inbox.paid_acks || []).some((ack) => ack
+        && ack.quote_id === pending.id
+        && ["open", "attached"].includes(String(ack.state || "")));
+    if (hasPaidSignal) continue;
     const pendingOwners = new Set();
     for (const item of pending.items || []) {
       for (const { friend } of index.get(String(item.tracking || "").toLowerCase()) || []) {
@@ -1548,6 +1554,86 @@ app.post("/api/inbox/pending/:id/resolve", requireAppAuth, async (req, res) => {
   } catch (error) {
     console.error(error);
     return res.status(500).json({ ok: false, error: "WRITE_FAILED" });
+  }
+});
+
+/** Ops: reopen parcels that were wrongly shipped (e.g. late warehouse arrivals folded into a prior 拍). */
+app.post("/api/inbox/parcels/reopen", requireInboxSecret, async (req, res) => {
+  const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+  const items = rawItems
+    .map((item) => (typeof item === "string"
+      ? { tracking: item, weight: null }
+      : { tracking: String(item?.tracking || "").trim(), weight: Number.isFinite(Number(item?.weight)) ? Number(item.weight) : null }))
+    .filter((item) => item.tracking);
+  if (!items.length) return res.status(400).json({ ok: false, error: "NO_ITEMS" });
+
+  try {
+    const result = await withWriteLock(async () => {
+      const data = await readDataFile();
+      const index = buildServerTrackingIndex(data);
+      const nowIso = new Date().toISOString();
+      const reopened = [];
+      const missing = [];
+      const unchanged = [];
+
+      items.forEach(({ tracking, weight }) => {
+        const entries = index.get(tracking.toLowerCase()) || [];
+        if (!entries.length) {
+          missing.push(tracking);
+          return;
+        }
+        entries.forEach(({ friend, parcel }) => {
+          if (parcel.status !== "shipped_to_taiwan") {
+            if (Number.isFinite(weight) && Number(parcel.weight_kg) !== weight) {
+              parcel.weight_kg = weight;
+              unchanged.push({ tracking, owner: friend.name, note: "already_open_weight_updated" });
+            } else {
+              unchanged.push({ tracking, owner: friend.name, status: parcel.status });
+            }
+            return;
+          }
+          if (parcel.taiwan_parcel_group_id) {
+            const gid = parcel.taiwan_parcel_group_id;
+            parcel.taiwan_parcel_group_id = null;
+            data.taiwan_parcel_groups = (data.taiwan_parcel_groups || []).map((group) => {
+              if (group.id !== gid) return group;
+              return {
+                ...group,
+                parcel_ids: (group.parcel_ids || []).filter((id) => id !== parcel.id)
+              };
+            });
+          }
+          parcel.status = "arrived_at_warehouse";
+          parcel.shipped_to_taiwan_time = null;
+          if (!parcel.arrived_at_warehouse_time) parcel.arrived_at_warehouse_time = nowIso;
+          if (Number.isFinite(weight)) parcel.weight_kg = weight;
+          reopened.push({
+            tracking: parcel.tracking_id_china,
+            owner: friend.name || "",
+            weight: Number(parcel.weight_kg || 0)
+          });
+        });
+      });
+
+      if (reopened.length) {
+        await backupCurrentDataFile();
+        await writeDataFile({ ...data, version: data.version + 1 });
+        const inbox = await readInbox();
+        inbox.log.push({
+          at: nowIso,
+          message_ts: "",
+          type: "reopen",
+          text: `淘寶/誤出轉運改回已到倉 ${reopened.length} 筆：${reopened.map((u) => `${u.weight.toFixed(1)} ${u.tracking} ${u.owner}`).join("、")}`
+        });
+        await writeInbox(inbox);
+      }
+
+      return { reopened, missing, unchanged };
+    });
+    return res.json({ ok: true, ...result });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ ok: false, error: "REOPEN_FAILED" });
   }
 });
 
